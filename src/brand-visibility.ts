@@ -32,6 +32,7 @@ interface SerpLocalResult {
   phone?: string;
   website?: string;
   links?: { website?: string };
+  place_id?: string;
 }
 
 interface SerpNewsResult {
@@ -92,6 +93,8 @@ export interface LocalPresence {
   address: string | null;
   phone: string | null;
   website: string | null;
+  /** Google's numeric place id (CID) — opens the profile at maps.google.com/?cid=… */
+  placeId?: string | null;
 }
 
 export interface BrandVisibilityResult {
@@ -239,6 +242,7 @@ async function fetchOrganicAndFeatures(
         rating: localMatch.rating ?? null,
         reviewCount: safeReviewCount(localMatch.reviews),
         position: localMatch.position ?? null,
+        placeId: localMatch.place_id ?? null,
         address: localMatch.address ?? null,
         phone: localMatch.phone ?? null,
         website: (() => {

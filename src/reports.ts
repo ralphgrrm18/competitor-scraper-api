@@ -3,6 +3,15 @@ import { geocodeLocation, cityLabel, Coords } from "./geocode";
 import { scrapeGoogleMaps, ScrapedBusiness } from "./scraper";
 import { getBrandVisibility, BrandVisibilityResult, resolveSerpLocation } from "./brand-visibility";
 import { runExclusive } from "./queue";
+import { scrapeGBPDetail } from "./gbp-scraper";
+
+/** The client's own Google Business Profile — used when they aren't in the top results. */
+export interface ClientGbp {
+  url: string;
+  name: string;
+  rating: number | null;
+  reviewCount: number | null;
+}
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -34,6 +43,7 @@ interface ReportRow {
   brand_error: string | null;
   maps_rank: number | null;
   search_rank: number | null;
+  client_gbp: ClientGbp | null;
   created_at: Date;
   completed_at: Date | null;
 }
@@ -109,7 +119,11 @@ function summarize(r: ReportRow): ReportSummary {
   const mapsMatch = findClient(r.maps, r.domain, r.client_name);
   const searchMatch = findClient(r.search, r.domain, r.client_name);
   const local = r.brand?.localPresence ?? null;
-  const ratingSource = mapsMatch ?? searchMatch;
+  const gbp = r.client_gbp;
+  // Prefer whichever source actually has review data
+  const ratingSource = [mapsMatch, searchMatch, gbp, local].find(
+    (s) => s && (s.rating !== null || s.reviewCount !== null)
+  ) ?? null;
   return {
     id: r.id,
     clientName: r.client_name,
@@ -123,8 +137,8 @@ function summarize(r: ReportRow): ReportSummary {
     searchRank: r.search_rank,
     searchTotal: r.search ? r.search.length : null,
     organicPosition: r.brand?.domainFirstPosition ?? null,
-    rating: ratingSource?.rating ?? local?.rating ?? null,
-    reviewCount: ratingSource?.reviewCount ?? local?.reviewCount ?? null,
+    rating: ratingSource?.rating ?? null,
+    reviewCount: ratingSource?.reviewCount ?? null,
     hasErrors: !!(r.maps_error || r.search_error || r.brand_error),
   };
 }
@@ -148,6 +162,7 @@ function serialize(r: ReportRow) {
     errors: { maps: r.maps_error, search: r.search_error, brand: r.brand_error },
     mapsRank: r.maps_rank,
     searchRank: r.search_rank,
+    clientGbp: r.client_gbp,
     summary: summarize(r),
   };
 }
@@ -209,7 +224,9 @@ async function runReport(id: string, input: CreateReportInput, domain: string): 
     try {
       const coords = await coordsPromise;
       const results = await run(coords);
-      const rank = findClient(results, domain, clientName)?.rank ?? null;
+      const match = findClient(results, domain, clientName);
+      const rank = match?.rank ?? null;
+      if (match && (match.rating !== null || match.reviewCount !== null)) clientInLists = true;
       await db.query(
         `update reports set ${name} = $2, ${name}_rank = $3 where id = $1`,
         [id, JSON.stringify(results), rank]
@@ -219,12 +236,16 @@ async function runReport(id: string, input: CreateReportInput, domain: string): 
     }
   }
 
+  let brandResult: BrandVisibilityResult | null = null;
+  let clientInLists = false;
+
   async function brandPart() {
     try {
       // Search the brand name from the client's city, like a nearby customer would
       const coords = await coordsPromise.catch(() => null);
       const serpLocation = coords ? await resolveSerpLocation(coords.city, coords.state) : undefined;
       const result = await getBrandVisibility(clientName, domain, serpLocation);
+      brandResult = result;
       await db.query(`update reports set brand = $2 where id = $1`, [id, JSON.stringify(result)]);
     } catch (err) {
       await saveError(id, "brand", err);
@@ -238,6 +259,27 @@ async function runReport(id: string, input: CreateReportInput, domain: string): 
       part("maps", (c) => runExclusive(() => scrapeGoogleMaps(keyword, c.lat, c.lng, { mode: "maps" }))),
       brandPart(),
     ]);
+
+    // Client not in the top results with review data → read their own Google profile.
+    // Free (Playwright), and the only reliable source when a business has no reviews.
+    const placeId = (brandResult as BrandVisibilityResult | null)?.localPresence?.placeId;
+    if (!clientInLists && placeId) {
+      try {
+        const url = `https://maps.google.com/?cid=${placeId}&hl=en`;
+        const d = await runExclusive(() => scrapeGBPDetail(url));
+        // The profile loaded but shows no stars or count → the business has no reviews yet
+        const noReviews = !!d.name && d.rating === null && d.reviewCount === null;
+        const gbp: ClientGbp = {
+          url,
+          name: d.name,
+          rating: d.rating,
+          reviewCount: noReviews ? 0 : d.reviewCount,
+        };
+        await db.query(`update reports set client_gbp = $2 where id = $1`, [id, JSON.stringify(gbp)]);
+      } catch (err) {
+        console.error(`[report ${id}] client profile:`, shortError(err, "profile lookup failed"));
+      }
+    }
   } finally {
     // Always finish, so a report never stays "running" forever
     await db.query(`update reports set status = 'complete', completed_at = now() where id = $1`, [id]);

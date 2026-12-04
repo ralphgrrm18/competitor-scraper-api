@@ -54,6 +54,7 @@ export async function initDb(): Promise<void> {
       completed_at  timestamptz
     );
     create index if not exists reports_domain_idx on reports (domain, created_at desc);
+    alter table reports add column if not exists client_gbp jsonb;
   `);
 
   // Any report still "running" when the server restarted will never finish.
