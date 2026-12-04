@@ -144,6 +144,9 @@ app.post("/api/reports", async (req, res) => {
   if (!clientName?.trim()) { res.status(400).json({ error: "clientName is required" }); return; }
   if (!domain?.trim()) { res.status(400).json({ error: "domain is required" }); return; }
   if (!keyword?.trim()) { res.status(400).json({ error: "keyword is required" }); return; }
+  if (/^(https?:\/\/|www\.)|\.(com|net|org|co|us|biz)(\/|$)/i.test(keyword.trim())) {
+    res.status(400).json({ error: "The keyword looks like a website. Enter a search term instead, e.g. \"home care\"." }); return;
+  }
 
   const hasCoords = lat !== undefined && lng !== undefined && lat !== "" && lng !== "";
   const parsedLat = hasCoords ? parseFloat(String(lat)) : undefined;

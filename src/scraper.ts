@@ -201,7 +201,60 @@ async function scrapeListPage(
     const searchUrl = `https://www.google.com/maps/search/${encodeURIComponent(keyword)}/@${lat},${lng},14z?hl=en`;
     await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
     await dismissConsentBanner(page);
-    await page.waitForSelector('[role="feed"]', { timeout: 15000 });
+
+    // Maps can show a results list, jump straight to one business, or say it found nothing.
+    const outcome = await page
+      .waitForFunction(
+        () => {
+          if (document.querySelector('[role="feed"]')) return "list";
+          if (document.querySelector("h1.DUwDvf")) return "place";
+          const text = document.body?.innerText ?? "";
+          if (/can't find|can.t find|no results found/i.test(text)) return "none";
+          if (/unusual traffic|not a robot/i.test(text)) return "blocked";
+          return false;
+        },
+        undefined,
+        { timeout: 30000 }
+      )
+      .then((h) => h.jsonValue() as Promise<string>)
+      .catch(() => "timeout");
+
+    if (outcome === "none") return [];
+    if (outcome === "blocked") {
+      throw new Error("Google Maps temporarily blocked the request. Wait a few minutes and re-run.");
+    }
+    if (outcome === "timeout") {
+      throw new Error("Google Maps didn't load any results within 30 seconds. Re-run the report; if it keeps happening, try a broader keyword.");
+    }
+    if (outcome === "place") {
+      // A single matching business — return it as the only result
+      const one = await page.evaluate(() => {
+        const name = (document.querySelector("h1.DUwDvf") as HTMLElement)?.innerText?.trim() ?? "";
+        const starEl = document.querySelector('[role="main"] [aria-label*=" stars"]');
+        const stars = starEl?.getAttribute("aria-label")?.match(/([\d.,]+)\s*stars?/i);
+        const revEl = Array.from(document.querySelectorAll('[role="main"] [aria-label*="review"]'))
+          .map((e) => e.getAttribute("aria-label") ?? "")
+          .find((a) => /\d[\d,]*\s+reviews?/i.test(a));
+        const revs = revEl?.match(/(\d[\d,]*)\s+reviews?/i);
+        const category = (document.querySelector("button.DkEaL") as HTMLElement)?.innerText?.trim() ?? "";
+        const address = (document.querySelector('button[data-item-id="address"]') as HTMLElement)?.innerText?.trim() ?? "";
+        const website = (document.querySelector('a[data-item-id="authority"]') as HTMLAnchorElement)?.href ?? null;
+        return {
+          name,
+          rating: stars ? parseFloat(stars[1].replace(",", ".")) : null,
+          reviewCount: revs ? parseInt(revs[1].replace(/,/g, ""), 10) : null,
+          category,
+          address,
+          website,
+        };
+      });
+      if (!one.name) return [];
+      return [{
+        rank: 1, name: one.name, address: one.address, rating: one.rating, reviewCount: one.reviewCount,
+        category: one.category, phone: null, website: one.website, openNow: null,
+        weekdayHours: [], todayHours: null, mapsUrl: page.url(), photoCount: 0,
+      }];
+    }
 
     // Scroll to load more cards
     for (let i = 0; i < 5; i++) {

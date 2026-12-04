@@ -16,6 +16,7 @@ interface SerpKnowledgeGraph {
   description?: string;
   rating?: number;
   reviews?: number;
+  review_count?: number;
   address?: string;
   phone?: string;
   website?: string;
@@ -250,11 +251,11 @@ async function fetchOrganicAndFeatures(
           return isGoogleUrl(w) ? null : w;
         })(),
       }
-    : (kg?.rating || kg?.reviews)
+    : (kg?.rating || kg?.reviews || kg?.review_count)
     ? {
         name: kg.title ?? brandName,
         rating: kg.rating ?? null,
-        reviewCount: safeReviewCount(kg.reviews),
+        reviewCount: safeReviewCount(kg.reviews ?? kg.review_count),
         position: null,
         address: kg.address ?? null,
         phone: kg.phone ?? null,
