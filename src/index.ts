@@ -4,12 +4,17 @@ import { geocodeLocation } from "./geocode";
 import { scrapeGoogleMaps, ScrapeMode } from "./scraper";
 import { scrapeGBPDetail } from "./gbp-scraper";
 import { getBrandVisibility } from "./brand-visibility";
+import { initDb, hasDatabase } from "./db";
+import { runExclusive } from "./queue";
+import {
+  createReport, getReport, listReports, listClients, setBranded, deleteReport,
+} from "./reports";
 
 const app = express();
 const PORT = process.env.PORT ?? 3001;
 
 app.use(express.json());
-app.use(cors({ origin: "*", methods: ["POST", "GET"] }));
+app.use(cors({ origin: "*", methods: ["POST", "GET", "PATCH", "DELETE"] }));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true, ts: new Date().toISOString() });
@@ -53,10 +58,12 @@ app.post("/api/scrape", async (req, res) => {
     }
 
     const scrapeMode: ScrapeMode = mode === "search" ? "search" : "maps";
-    const results = await scrapeGoogleMaps(keyword.trim(), coords.lat, coords.lng, {
-      mode: scrapeMode,
-      location: location?.trim(),
-    });
+    const run = () =>
+      scrapeGoogleMaps(keyword.trim(), coords.lat, coords.lng, {
+        mode: scrapeMode,
+        location: location?.trim(),
+      });
+    const results = scrapeMode === "maps" ? await runExclusive(run) : await run();
     res.json({ results, coords, mode: scrapeMode });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Scrape failed";
@@ -106,6 +113,102 @@ app.post("/api/brand-visibility", async (req, res) => {
   }
 });
 
+// ─── Saved client reports ────────────────────────────────────────────────────
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function requireDb(res: express.Response): boolean {
+  if (hasDatabase()) return true;
+  res.status(503).json({ error: "Saved reports are not configured (DATABASE_URL missing on the server)." });
+  return false;
+}
+
+function fail(res: express.Response, tag: string, err: unknown) {
+  const message = err instanceof Error ? err.message : "Request failed";
+  console.error(`[${tag}]`, message);
+  res.status(500).json({ error: message });
+}
+
+app.post("/api/reports", async (req, res) => {
+  if (!requireDb(res)) return;
+  const { clientName, domain, keyword, location, lat, lng, branded } = req.body as {
+    clientName?: string; domain?: string; keyword?: string; location?: string;
+    lat?: number | string; lng?: number | string; branded?: boolean;
+  };
+  if (!clientName?.trim()) { res.status(400).json({ error: "clientName is required" }); return; }
+  if (!domain?.trim()) { res.status(400).json({ error: "domain is required" }); return; }
+  if (!keyword?.trim()) { res.status(400).json({ error: "keyword is required" }); return; }
+
+  const hasCoords = lat !== undefined && lng !== undefined && lat !== "" && lng !== "";
+  const parsedLat = hasCoords ? parseFloat(String(lat)) : undefined;
+  const parsedLng = hasCoords ? parseFloat(String(lng)) : undefined;
+  if (hasCoords && (isNaN(parsedLat!) || isNaN(parsedLng!))) {
+    res.status(400).json({ error: "lat and lng must be valid numbers" }); return;
+  }
+  if (!hasCoords && !location?.trim()) {
+    res.status(400).json({ error: "provide either location or lat/lng coordinates" }); return;
+  }
+
+  try {
+    const id = await createReport({
+      clientName, domain, keyword,
+      location: hasCoords ? undefined : location,
+      lat: parsedLat, lng: parsedLng,
+      branded: branded !== false,
+    });
+    res.status(201).json({ id });
+  } catch (err) { fail(res, "reports:create", err); }
+});
+
+app.get("/api/reports", async (req, res) => {
+  if (!requireDb(res)) return;
+  try {
+    const domain = typeof req.query.domain === "string" ? req.query.domain : undefined;
+    res.json({ reports: await listReports(domain) });
+  } catch (err) { fail(res, "reports:list", err); }
+});
+
+app.get("/api/reports/:id", async (req, res) => {
+  if (!requireDb(res)) return;
+  if (!UUID_RE.test(req.params.id)) { res.status(404).json({ error: "Report not found" }); return; }
+  try {
+    const report = await getReport(req.params.id);
+    if (!report) { res.status(404).json({ error: "Report not found" }); return; }
+    res.json(report);
+  } catch (err) { fail(res, "reports:get", err); }
+});
+
+app.patch("/api/reports/:id", async (req, res) => {
+  if (!requireDb(res)) return;
+  const { branded } = req.body as { branded?: unknown };
+  if (!UUID_RE.test(req.params.id) || typeof branded !== "boolean") {
+    res.status(400).json({ error: "branded (boolean) is required" }); return;
+  }
+  try {
+    const ok = await setBranded(req.params.id, branded);
+    if (!ok) { res.status(404).json({ error: "Report not found" }); return; }
+    res.json({ ok: true });
+  } catch (err) { fail(res, "reports:patch", err); }
+});
+
+app.delete("/api/reports/:id", async (req, res) => {
+  if (!requireDb(res)) return;
+  if (!UUID_RE.test(req.params.id)) { res.status(404).json({ error: "Report not found" }); return; }
+  try {
+    const ok = await deleteReport(req.params.id);
+    if (!ok) { res.status(404).json({ error: "Report not found" }); return; }
+    res.json({ ok: true });
+  } catch (err) { fail(res, "reports:delete", err); }
+});
+
+app.get("/api/clients", async (_req, res) => {
+  if (!requireDb(res)) return;
+  try {
+    res.json({ clients: await listClients() });
+  } catch (err) { fail(res, "clients:list", err); }
+});
+
 app.listen(PORT, () => {
   console.log(`Scraper API listening on port ${PORT}`);
+  initDb().catch((err) => console.error("[db] init failed:", err instanceof Error ? err.message : err));
 });
