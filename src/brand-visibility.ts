@@ -31,6 +31,7 @@ interface SerpLocalResult {
   address?: string;
   phone?: string;
   website?: string;
+  links?: { website?: string };
 }
 
 interface SerpNewsResult {
@@ -45,7 +46,8 @@ interface SerpGoogleResponse {
   organic_results?: SerpOrganicResult[];
   knowledge_graph?: SerpKnowledgeGraph;
   sitelinks?: { inline?: unknown[]; expanded?: unknown[] };
-  local_results?: SerpLocalResult[];
+  // SerpAPI returns either a plain array or { places: [...] } depending on layout
+  local_results?: SerpLocalResult[] | { places?: SerpLocalResult[] };
   news_results?: SerpNewsResult[];
   top_stories?: SerpNewsResult[];
   search_information?: { total_results?: string };
@@ -140,7 +142,8 @@ function extractSourceName(source: string | { name?: string } | undefined): stri
 async function fetchOrganicAndFeatures(
   brandName: string,
   domain: string,
-  apiKey: string
+  apiKey: string,
+  location?: string
 ): Promise<{
   organicResults: BrandedResult[];
   serpFeatures: SerpFeature[];
@@ -156,6 +159,8 @@ async function fetchOrganicAndFeatures(
     num: "10",
     api_key: apiKey,
   });
+  // Search from the client's area — Google only shows the local pack to nearby searchers
+  if (location) params.set("location", location);
 
   const res = await fetch(`https://serpapi.com/search?${params}`);
   const data = (await res.json()) as SerpGoogleResponse;
@@ -175,14 +180,20 @@ async function fetchOrganicAndFeatures(
     };
   });
 
-  const firstResult = data.organic_results?.[0];
-  const hasSitelinks = !!(
-    firstResult?.sitelinks?.inline?.length ||
-    firstResult?.sitelinks?.expanded?.length ||
-    data.sitelinks?.inline?.length ||
-    data.sitelinks?.expanded?.length
+  // Sitelinks only count when they belong to the client's own result
+  const brandResult = data.organic_results?.find((r) =>
+    (r.link ?? "").toLowerCase().includes(normalizedDomain)
   );
-  const hasLocalPack = !!(data.local_results?.length);
+  const hasSitelinks = !!(
+    brandResult?.sitelinks?.inline?.length ||
+    brandResult?.sitelinks?.expanded?.length ||
+    (brandResult === data.organic_results?.[0] &&
+      (data.sitelinks?.inline?.length || data.sitelinks?.expanded?.length))
+  );
+  const localList: SerpLocalResult[] = Array.isArray(data.local_results)
+    ? data.local_results
+    : data.local_results?.places ?? [];
+  const hasLocalPack = localList.length > 0;
   const hasNews = !!(data.news_results?.length || data.top_stories?.length);
 
   const serpFeatures: SerpFeature[] = [
@@ -201,21 +212,25 @@ async function fetchOrganicAndFeatures(
       type: "local_pack",
       label: "Local Pack",
       present: hasLocalPack,
-      detail: hasLocalPack ? `${data.local_results!.length} businesses shown` : undefined,
+      detail: hasLocalPack ? `${localList.length} businesses shown` : undefined,
     },
     {
       type: "news",
-      label: "News Results",
+      label: "Top Stories (news box)",
       present: hasNews,
     },
   ];
 
-  // Try local_results first, fall back to knowledge_graph for branded searches
-  const firstWord = brandName.toLowerCase().split(" ")[0];
+  // Find the client in the local pack: website domain first, then business name.
+  // Never fall back to the first listing — that may be a competitor.
+  const simplify = (t: string) => t.toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9]/g, "");
+  const brandKey = simplify(brandName);
   const localMatch =
-    data.local_results?.find((r) =>
-      r.title?.toLowerCase().includes(firstWord)
-    ) ?? data.local_results?.[0];
+    localList.find((r) => (r.website ?? r.links?.website ?? "").toLowerCase().includes(normalizedDomain)) ??
+    localList.find((r) => {
+      const t = simplify(r.title ?? "");
+      return !!t && (t.includes(brandKey) || brandKey.includes(t));
+    });
 
   const kg = data.knowledge_graph;
   const localPresence: LocalPresence | null = localMatch
@@ -226,7 +241,10 @@ async function fetchOrganicAndFeatures(
         position: localMatch.position ?? null,
         address: localMatch.address ?? null,
         phone: localMatch.phone ?? null,
-        website: isGoogleUrl(localMatch.website) ? null : (localMatch.website ?? null),
+        website: (() => {
+          const w = localMatch.website ?? localMatch.links?.website ?? null;
+          return isGoogleUrl(w) ? null : w;
+        })(),
       }
     : (kg?.rating || kg?.reviews)
     ? {
@@ -290,13 +308,14 @@ async function fetchNewsMentions(brandName: string, apiKey: string): Promise<New
 
 export async function getBrandVisibility(
   brandName: string,
-  domain: string
+  domain: string,
+  location?: string
 ): Promise<BrandVisibilityResult> {
   const apiKey = process.env.SERPAPI_API_KEY;
   if (!apiKey) throw new Error("SERPAPI_API_KEY is not set");
 
   const [mainResults, newsResults] = await Promise.all([
-    fetchOrganicAndFeatures(brandName, domain, apiKey),
+    fetchOrganicAndFeatures(brandName, domain, apiKey, location),
     fetchNewsMentions(brandName, apiKey),
   ]);
 
@@ -322,4 +341,51 @@ export async function getBrandVisibility(
     newsMentions: allNews.slice(0, 10),
     localPresence: mainResults.localPresence,
   };
+}
+
+// ─── SerpAPI location lookup ──────────────────────────────────────────────────
+// Turns "Cinnaminson", "NJ" into SerpAPI's canonical "Cinnaminson,New Jersey,United States".
+// The Locations API is free and doesn't count against the monthly search quota.
+
+const US_STATES: Record<string, string> = {
+  AL: "Alabama", AK: "Alaska", AZ: "Arizona", AR: "Arkansas", CA: "California", CO: "Colorado",
+  CT: "Connecticut", DE: "Delaware", DC: "District of Columbia", FL: "Florida", GA: "Georgia",
+  HI: "Hawaii", ID: "Idaho", IL: "Illinois", IN: "Indiana", IA: "Iowa", KS: "Kansas", KY: "Kentucky",
+  LA: "Louisiana", ME: "Maine", MD: "Maryland", MA: "Massachusetts", MI: "Michigan", MN: "Minnesota",
+  MS: "Mississippi", MO: "Missouri", MT: "Montana", NE: "Nebraska", NV: "Nevada", NH: "New Hampshire",
+  NJ: "New Jersey", NM: "New Mexico", NY: "New York", NC: "North Carolina", ND: "North Dakota",
+  OH: "Ohio", OK: "Oklahoma", OR: "Oregon", PA: "Pennsylvania", RI: "Rhode Island",
+  SC: "South Carolina", SD: "South Dakota", TN: "Tennessee", TX: "Texas", UT: "Utah", VT: "Vermont",
+  VA: "Virginia", WA: "Washington", WV: "West Virginia", WI: "Wisconsin", WY: "Wyoming",
+};
+
+export async function resolveSerpLocation(city?: string, state?: string): Promise<string | undefined> {
+  if (!city) return undefined;
+  const exact = await lookupSerpLocation(city, state);
+  if (exact) return exact;
+  // OpenStreetMap often says "Cinnaminson Township" / "City of X" — SerpAPI uses the bare name
+  const bare = city
+    .replace(/\b(city|town|village)\s+of\b/gi, "")
+    .replace(/\b(charter\s+)?(township|twp|borough|village|town|city)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return bare && bare !== city ? lookupSerpLocation(bare, state) : undefined;
+}
+
+async function lookupSerpLocation(city: string, state?: string): Promise<string | undefined> {
+  const stateName = state ? (US_STATES[state.toUpperCase()] ?? state) : undefined;
+  try {
+    const res = await fetch(
+      `https://serpapi.com/locations.json?q=${encodeURIComponent(city)}&limit=10`,
+      { signal: AbortSignal.timeout(8000) }
+    );
+    if (!res.ok) return undefined;
+    const list = (await res.json()) as { canonical_name?: string; target_type?: string; country_code?: string }[];
+    const match =
+      list.find((l) => l.target_type === "City" && (!stateName || l.canonical_name?.includes(`,${stateName},`))) ??
+      list.find((l) => !stateName || l.canonical_name?.includes(`,${stateName},`));
+    return match?.canonical_name;
+  } catch {
+    return undefined;
+  }
 }

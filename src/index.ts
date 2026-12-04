@@ -1,9 +1,9 @@
 import express from "express";
 import cors from "cors";
-import { geocodeLocation } from "./geocode";
+import { geocodeLocation, cityLabel } from "./geocode";
 import { scrapeGoogleMaps, ScrapeMode } from "./scraper";
 import { scrapeGBPDetail } from "./gbp-scraper";
-import { getBrandVisibility } from "./brand-visibility";
+import { getBrandVisibility, resolveSerpLocation } from "./brand-visibility";
 import { initDb, hasDatabase } from "./db";
 import { runExclusive } from "./queue";
 import {
@@ -43,7 +43,7 @@ app.post("/api/scrape", async (req, res) => {
   }
 
   try {
-    let coords: { lat: number; lng: number; displayName: string };
+    let coords: Awaited<ReturnType<typeof geocodeLocation>>;
 
     if (hasManualCoords) {
       const parsedLat = parseFloat(String(lat));
@@ -61,7 +61,7 @@ app.post("/api/scrape", async (req, res) => {
     const run = () =>
       scrapeGoogleMaps(keyword.trim(), coords.lat, coords.lng, {
         mode: scrapeMode,
-        location: location?.trim(),
+        location: cityLabel(coords) ?? location?.trim(),
       });
     const results = scrapeMode === "maps" ? await runExclusive(run) : await run();
     res.json({ results, coords, mode: scrapeMode });
@@ -89,9 +89,10 @@ app.post("/api/scrape-gbp", async (req, res) => {
 });
 
 app.post("/api/brand-visibility", async (req, res) => {
-  const { brandName, domain } = req.body as {
+  const { brandName, domain, location } = req.body as {
     brandName?: string;
     domain?: string;
+    location?: string; // optional — search from this area so the local pack shows
   };
 
   if (!brandName?.trim()) {
@@ -104,7 +105,12 @@ app.post("/api/brand-visibility", async (req, res) => {
   }
 
   try {
-    const result = await getBrandVisibility(brandName.trim(), domain.trim());
+    let serpLocation: string | undefined;
+    if (location?.trim()) {
+      const c = await geocodeLocation(location.trim()).catch(() => null);
+      serpLocation = c ? await resolveSerpLocation(c.city, c.state) : undefined;
+    }
+    const result = await getBrandVisibility(brandName.trim(), domain.trim(), serpLocation);
     res.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Brand visibility check failed";

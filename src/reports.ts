@@ -1,7 +1,7 @@
 import { getPool } from "./db";
-import { geocodeLocation } from "./geocode";
+import { geocodeLocation, cityLabel, Coords } from "./geocode";
 import { scrapeGoogleMaps, ScrapedBusiness } from "./scraper";
-import { getBrandVisibility, BrandVisibilityResult } from "./brand-visibility";
+import { getBrandVisibility, BrandVisibilityResult, resolveSerpLocation } from "./brand-visibility";
 import { runExclusive } from "./queue";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -196,14 +196,15 @@ async function runReport(id: string, input: CreateReportInput, domain: string): 
   const keyword = input.keyword.trim();
   const clientName = input.clientName.trim();
 
-  const coordsPromise =
+  const coordsPromise: Promise<Coords> =
     input.lat !== undefined && input.lng !== undefined
-      ? Promise.resolve({ lat: input.lat, lng: input.lng })
+      ? Promise.resolve({ lat: input.lat, lng: input.lng, displayName: `${input.lat}, ${input.lng}` })
       : geocodeLocation(input.location!.trim());
+  coordsPromise.catch(() => undefined); // handled per part below
 
   async function part(
     name: "maps" | "search",
-    run: (c: { lat: number; lng: number }) => Promise<ScrapedBusiness[]>
+    run: (c: Coords) => Promise<ScrapedBusiness[]>
   ) {
     try {
       const coords = await coordsPromise;
@@ -220,7 +221,10 @@ async function runReport(id: string, input: CreateReportInput, domain: string): 
 
   async function brandPart() {
     try {
-      const result = await getBrandVisibility(clientName, domain);
+      // Search the brand name from the client's city, like a nearby customer would
+      const coords = await coordsPromise.catch(() => null);
+      const serpLocation = coords ? await resolveSerpLocation(coords.city, coords.state) : undefined;
+      const result = await getBrandVisibility(clientName, domain, serpLocation);
       await db.query(`update reports set brand = $2 where id = $1`, [id, JSON.stringify(result)]);
     } catch (err) {
       await saveError(id, "brand", err);
@@ -229,7 +233,8 @@ async function runReport(id: string, input: CreateReportInput, domain: string): 
 
   try {
     await Promise.all([
-      part("search", (c) => scrapeGoogleMaps(keyword, c.lat, c.lng, { mode: "search", location: input.location })),
+      // Query by "City, ST" — a full street address in the query confuses Google's local results
+      part("search", (c) => scrapeGoogleMaps(keyword, c.lat, c.lng, { mode: "search", location: cityLabel(c) ?? input.location })),
       part("maps", (c) => runExclusive(() => scrapeGoogleMaps(keyword, c.lat, c.lng, { mode: "maps" }))),
       brandPart(),
     ]);
