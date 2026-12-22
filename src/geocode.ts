@@ -54,7 +54,7 @@ async function geocodeNominatim(params: Record<string, string>): Promise<Coords 
     headers: { "User-Agent": UA, "Accept-Language": "en" },
     signal: AbortSignal.timeout(10000),
   });
-  if (!res.ok) throw new Error(`Geocoding service error (${res.status}) — please try again.`);
+  if (!res.ok) throw new Error(`Nominatim error (${res.status})`);
 
   let data: Array<{
     lat: string; lon: string; display_name: string;
@@ -100,7 +100,7 @@ async function geocodePhoton(q: string): Promise<Coords | null> {
     headers: { "User-Agent": UA },
     signal: AbortSignal.timeout(10000),
   });
-  if (!res.ok) throw new Error(`Geocoding service error (${res.status}) — please try again.`);
+  if (!res.ok) throw new Error(`Photon error (${res.status})`);
   const data = (await res.json()) as {
     features?: {
       geometry: { coordinates: [number, number] };
@@ -121,52 +121,99 @@ async function geocodePhoton(q: string): Promise<Coords | null> {
   };
 }
 
-/** Nominatim first; if it errors (blocked / rate-limited), try Photon with the same text. */
-async function lookup(q: string, nominatimExtra: Record<string, string> = {}): Promise<Coords | null> {
-  let firstErr: unknown;
-  try {
-    const params = nominatimExtra.postalcode ? nominatimExtra : { q, ...nominatimExtra };
-    return await geocodeNominatim(params);
-  } catch (err) {
-    firstErr = err;
-    console.warn("[geocode] Nominatim failed, falling back to Photon:", err instanceof Error ? err.message : err);
-  }
-  try {
-    // Photon has no country filter; a bare ZIP like "08057" can match abroad.
-    return await geocodePhoton(/^\d{5}(-\d{4})?$/.test(q) ? `${q}, USA` : q);
-  } catch (err) {
-    console.warn("[geocode] Photon failed:", err instanceof Error ? err.message : err);
-    throw firstErr;
-  }
+// ─── Zippopotam.us — US ZIP → place; not OSM-based, so not caught by OSM blocks ──
+
+async function geocodeZip(zip: string): Promise<Coords | null> {
+  const res = await fetch(`https://api.zippopotam.us/us/${zip}`, {
+    headers: { "User-Agent": UA },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Zippopotam error (${res.status})`);
+  const data = (await res.json()) as {
+    places?: { "place name": string; latitude: string; longitude: string; "state abbreviation": string }[];
+  };
+  const p = data.places?.[0];
+  if (!p) return null;
+  return {
+    lat: parseFloat(p.latitude),
+    lng: parseFloat(p.longitude),
+    displayName: `${p["place name"]}, ${p["state abbreviation"]} ${zip}, United States`,
+    city: p["place name"],
+    state: p["state abbreviation"],
+  };
+}
+
+// ─── Open-Meteo geocoding — city names, no key, not OSM-based ────────────────
+
+async function geocodeOpenMeteo(city: string, stateAbbr: string): Promise<Coords | null> {
+  const qs = new URLSearchParams({ name: city, count: "20", countryCode: "US", language: "en", format: "json" });
+  const res = await fetch(`https://geocoding-api.open-meteo.com/v1/search?${qs}`, {
+    headers: { "User-Agent": UA },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`Open-Meteo error (${res.status})`);
+  const data = (await res.json()) as {
+    results?: { name: string; latitude: number; longitude: number; admin1?: string }[];
+  };
+  const r = data.results?.find((x) => x.admin1 && US_STATES[x.admin1] === stateAbbr);
+  if (!r) return null;
+  return {
+    lat: r.latitude,
+    lng: r.longitude,
+    displayName: `${r.name}, ${r.admin1}, United States`,
+    city: r.name,
+    state: stateAbbr,
+  };
 }
 
 // ─── Public entry: try progressively looser lookups ──────────────────────────
+// Nominatim and Photon (both OSM) block or rate-limit shared cloud IPs such as
+// Render's (HTTP 629 etc.), so every provider failure is recorded and skipped
+// rather than ending the search; errors only surface if nothing matched.
 
 export async function geocodeLocation(location: string): Promise<Coords> {
   const q = location.trim();
-  const looksLikeStreet = /^\d+\s+\S/.test(q);
+  const errors: string[] = [];
 
-  if (looksLikeStreet) {
-    const census = await geocodeCensus(q);
-    if (census) return census;
+  async function attempt(name: string, fn: () => Promise<Coords | null>): Promise<Coords | null> {
+    try {
+      return await fn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[geocode] ${name} failed for "${q}": ${msg}`);
+      errors.push(msg);
+      return null;
+    }
   }
 
-  const full = await lookup(q);
-  if (full) return full;
-
-  // Fall back to ZIP code, then "City, ST" taken from the end of the address
   const zip = q.match(/\b(\d{5})(?:-\d{4})?\s*$/)?.[1];
-  if (zip) {
-    const byZip = await lookup(`${zip}, USA`, { postalcode: zip, countrycodes: "us" });
-    if (byZip) return byZip;
-  }
   const cityState = q.match(/([A-Za-z .'-]+),\s*([A-Z]{2})\b/);
-  if (cityState) {
-    const city = cityState[1].trim().split(/\s+/).filter((w) => !/^\d/.test(w)).slice(-3).join(" ");
-    const byCity = await lookup(`${city}, ${cityState[2]}`, { countrycodes: "us" });
-    if (byCity) return byCity;
+  const city = cityState?.[1].trim().split(/\s+/).filter((w) => !/^\d/.test(w)).slice(-3).join(" ");
+  const st = cityState?.[2];
+
+  const steps: [string, () => Promise<Coords | null>][] = [];
+  if (/^\d+\s+\S/.test(q)) steps.push(["Census", () => geocodeCensus(q)]);
+  steps.push(["Nominatim", () => geocodeNominatim({ q })]);
+  // Photon has no country filter, so a bare ZIP can match abroad — leave ZIPs to Zippopotam.
+  if (!/^\d{5}(-\d{4})?$/.test(q)) steps.push(["Photon", () => geocodePhoton(q)]);
+  if (zip) {
+    steps.push(["Zippopotam", () => geocodeZip(zip)]);
+    steps.push(["Nominatim ZIP", () => geocodeNominatim({ postalcode: zip, countrycodes: "us" })]);
+  }
+  if (city && st) {
+    steps.push(["Open-Meteo", () => geocodeOpenMeteo(city, st)]);
+    steps.push(["Nominatim city", () => geocodeNominatim({ q: `${city}, ${st}`, countrycodes: "us" })]);
   }
 
+  for (const [name, fn] of steps) {
+    const hit = await attempt(name, fn);
+    if (hit) return hit;
+  }
+
+  if (errors.length) {
+    throw new Error(`Geocoding services unavailable (${[...new Set(errors)].join(", ")}). Try again, or enter lat/lng coordinates.`);
+  }
   throw new Error(`Could not find location: "${location}". Try a city and state, e.g. "Cinnaminson, NJ".`);
 }
 
