@@ -78,6 +78,68 @@ async function geocodeNominatim(params: Record<string, string>): Promise<Coords 
   };
 }
 
+// ─── Photon (komoot) — OSM-based, no key; fallback when Nominatim blocks us ──
+// Nominatim often rate-limits/blocks shared cloud IPs (e.g. Render), returning
+// non-standard statuses like 629. Photon is served from different infrastructure.
+
+const US_STATES: Record<string, string> = {
+  Alabama: "AL", Alaska: "AK", Arizona: "AZ", Arkansas: "AR", California: "CA", Colorado: "CO",
+  Connecticut: "CT", Delaware: "DE", "District of Columbia": "DC", Florida: "FL", Georgia: "GA",
+  Hawaii: "HI", Idaho: "ID", Illinois: "IL", Indiana: "IN", Iowa: "IA", Kansas: "KS", Kentucky: "KY",
+  Louisiana: "LA", Maine: "ME", Maryland: "MD", Massachusetts: "MA", Michigan: "MI", Minnesota: "MN",
+  Mississippi: "MS", Missouri: "MO", Montana: "MT", Nebraska: "NE", Nevada: "NV", "New Hampshire": "NH",
+  "New Jersey": "NJ", "New Mexico": "NM", "New York": "NY", "North Carolina": "NC", "North Dakota": "ND",
+  Ohio: "OH", Oklahoma: "OK", Oregon: "OR", Pennsylvania: "PA", "Rhode Island": "RI",
+  "South Carolina": "SC", "South Dakota": "SD", Tennessee: "TN", Texas: "TX", Utah: "UT", Vermont: "VT",
+  Virginia: "VA", Washington: "WA", "West Virginia": "WV", Wisconsin: "WI", Wyoming: "WY",
+};
+
+async function geocodePhoton(q: string): Promise<Coords | null> {
+  const qs = new URLSearchParams({ q, limit: "1", lang: "en" });
+  const res = await fetch(`https://photon.komoot.io/api/?${qs}`, {
+    headers: { "User-Agent": UA },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`Geocoding service error (${res.status}) — please try again.`);
+  const data = (await res.json()) as {
+    features?: {
+      geometry: { coordinates: [number, number] };
+      properties: { name?: string; city?: string; state?: string; country?: string; countrycode?: string; type?: string };
+    }[];
+  };
+  const f = data.features?.[0];
+  if (!f) return null;
+  const p = f.properties;
+  const city = p.type === "city" ? p.name : p.city ?? p.name;
+  const state = p.countrycode === "US" && p.state ? US_STATES[p.state] ?? p.state : p.state;
+  return {
+    lat: f.geometry.coordinates[1],
+    lng: f.geometry.coordinates[0],
+    displayName: [p.name, p.city !== p.name ? p.city : undefined, p.state, p.country].filter(Boolean).join(", "),
+    city,
+    state,
+  };
+}
+
+/** Nominatim first; if it errors (blocked / rate-limited), try Photon with the same text. */
+async function lookup(q: string, nominatimExtra: Record<string, string> = {}): Promise<Coords | null> {
+  let firstErr: unknown;
+  try {
+    const params = nominatimExtra.postalcode ? nominatimExtra : { q, ...nominatimExtra };
+    return await geocodeNominatim(params);
+  } catch (err) {
+    firstErr = err;
+    console.warn("[geocode] Nominatim failed, falling back to Photon:", err instanceof Error ? err.message : err);
+  }
+  try {
+    // Photon has no country filter; a bare ZIP like "08057" can match abroad.
+    return await geocodePhoton(/^\d{5}(-\d{4})?$/.test(q) ? `${q}, USA` : q);
+  } catch (err) {
+    console.warn("[geocode] Photon failed:", err instanceof Error ? err.message : err);
+    throw firstErr;
+  }
+}
+
 // ─── Public entry: try progressively looser lookups ──────────────────────────
 
 export async function geocodeLocation(location: string): Promise<Coords> {
@@ -89,19 +151,19 @@ export async function geocodeLocation(location: string): Promise<Coords> {
     if (census) return census;
   }
 
-  const full = await geocodeNominatim({ q });
+  const full = await lookup(q);
   if (full) return full;
 
   // Fall back to ZIP code, then "City, ST" taken from the end of the address
   const zip = q.match(/\b(\d{5})(?:-\d{4})?\s*$/)?.[1];
   if (zip) {
-    const byZip = await geocodeNominatim({ postalcode: zip, countrycodes: "us" });
+    const byZip = await lookup(`${zip}, USA`, { postalcode: zip, countrycodes: "us" });
     if (byZip) return byZip;
   }
   const cityState = q.match(/([A-Za-z .'-]+),\s*([A-Z]{2})\b/);
   if (cityState) {
     const city = cityState[1].trim().split(/\s+/).filter((w) => !/^\d/.test(w)).slice(-3).join(" ");
-    const byCity = await geocodeNominatim({ q: `${city}, ${cityState[2]}`, countrycodes: "us" });
+    const byCity = await lookup(`${city}, ${cityState[2]}`, { countrycodes: "us" });
     if (byCity) return byCity;
   }
 
