@@ -4,7 +4,7 @@ import { geocodeLocation, cityLabel } from "./geocode";
 import { scrapeGoogleMaps, ScrapeMode } from "./scraper";
 import { scrapeGBPDetail } from "./gbp-scraper";
 import { getBrandVisibility, resolveSerpLocation } from "./brand-visibility";
-import { initDb, hasDatabase } from "./db";
+import { initDb, hasDatabase, getPool } from "./db";
 import { runExclusive } from "./queue";
 import {
   createReport, getReport, listReports, listClients, setBranded, deleteReport,
@@ -16,8 +16,23 @@ const PORT = process.env.PORT ?? 3001;
 app.use(express.json());
 app.use(cors({ origin: "*", methods: ["POST", "GET", "PATCH", "DELETE"] }));
 
-app.get("/health", (_req, res) => {
-  res.json({ ok: true, ts: new Date().toISOString() });
+// UptimeRobot pings this every 5 min. The SELECT 1 counts as database activity,
+// which keeps the free Supabase project from auto-pausing after 7 idle days.
+// Always answers 200 so a database problem doesn't make Render restart the API.
+app.get("/health", async (_req, res) => {
+  let db: string = "disabled";
+  if (hasDatabase()) {
+    try {
+      await Promise.race([
+        getPool().query("select 1"),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000)),
+      ]);
+      db = "ok";
+    } catch (err) {
+      db = `error: ${err instanceof Error ? err.message : "unknown"}`;
+    }
+  }
+  res.json({ ok: true, db, ts: new Date().toISOString() });
 });
 
 app.post("/api/scrape", async (req, res) => {
