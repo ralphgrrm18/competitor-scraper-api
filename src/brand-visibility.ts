@@ -200,31 +200,6 @@ async function fetchOrganicAndFeatures(
   const hasLocalPack = localList.length > 0;
   const hasNews = !!(data.news_results?.length || data.top_stories?.length);
 
-  const serpFeatures: SerpFeature[] = [
-    {
-      type: "knowledge_panel",
-      label: "Knowledge Panel",
-      present: !!data.knowledge_graph,
-      detail: data.knowledge_graph?.description?.slice(0, 120),
-    },
-    {
-      type: "sitelinks",
-      label: "Sitelinks",
-      present: hasSitelinks,
-    },
-    {
-      type: "local_pack",
-      label: "Local Pack",
-      present: hasLocalPack,
-      detail: hasLocalPack ? `${localList.length} businesses shown` : undefined,
-    },
-    {
-      type: "news",
-      label: "Top Stories (news box)",
-      present: hasNews,
-    },
-  ];
-
   // Find the client in the local pack: website domain first, then business name.
   // Never fall back to the first listing — that may be a competitor.
   const simplify = (t: string) => t.toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9]/g, "");
@@ -262,6 +237,41 @@ async function fetchOrganicAndFeatures(
         website: isGoogleUrl(kg.website) ? null : (kg.website ?? null),
       }
     : null;
+
+  const serpFeatures: SerpFeature[] = [
+    {
+      type: "knowledge_panel",
+      label: "Knowledge Panel",
+      present: !!data.knowledge_graph,
+      detail: data.knowledge_graph?.description?.slice(0, 120),
+    },
+    {
+      type: "sitelinks",
+      label: "Sitelinks",
+      present: hasSitelinks,
+    },
+    {
+      // A search for the exact business name usually shows the business's own
+      // profile panel instead of a 3-pack, so "local pack present" alone read as
+      // "missing" for strong brands — and a pack of only competitors read as ✓.
+      // Count it when the client's own profile appears in either place.
+      type: "local_pack",
+      label: "Google Business Profile",
+      present: !!localPresence,
+      detail: localMatch
+        ? `#${localMatch.position ?? "?"} in the local pack`
+        : localPresence
+        ? "Shown as a profile panel"
+        : hasLocalPack
+        ? `Local pack shows ${localList.length} other businesses`
+        : undefined,
+    },
+    {
+      type: "news",
+      label: "Top Stories (news box)",
+      present: hasNews,
+    },
+  ];
 
   const newsSource = data.top_stories ?? data.news_results ?? [];
   const newsFromMain: NewsMention[] = newsSource.slice(0, 3).map((r) => ({
